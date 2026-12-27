@@ -223,6 +223,65 @@ function CheckupBanner({ rows }) {
   );
 }
 
+/* ===================== Trade history (sold positions) ===================== */
+const daysBetween = (a, b) => (a && b ? Math.max(0, Math.round((Date.parse(b) - Date.parse(a)) / 864e5)) : null);
+function TradeHistory({ closed, onUpdate, onDelete }) {
+  const [filter, setFilter] = useState("all");
+  const [editId, setEditId] = useState(null);
+  const rows = closed.map((c) => ({ ...c, pl: (c.sellPrice - c.buyPrice) * c.shares, plPct: c.buyPrice ? c.sellPrice / c.buyPrice - 1 : 0, held: daysBetween(c.buyDate, c.sellDate) }))
+    .filter((c) => filter === "all" || c.term === filter).sort((a, b) => (b.sellDate || "").localeCompare(a.sellDate || ""));
+  const sum = (list) => {
+    const wins = list.filter((c) => c.pl > 0), losses = list.filter((c) => c.pl <= 0);
+    return { n: list.length, pl: list.reduce((a, c) => a + c.pl, 0), win: list.length ? wins.length / list.length : 0,
+      avgWin: wins.length ? wins.reduce((a, c) => a + c.plPct, 0) / wins.length : null, avgLoss: losses.length ? losses.reduce((a, c) => a + c.plPct, 0) / losses.length : null };
+  };
+  const all = closed.map((c) => ({ ...c, pl: (c.sellPrice - c.buyPrice) * c.shares, plPct: c.buyPrice ? c.sellPrice / c.buyPrice - 1 : 0 }));
+  const S = { all: sum(all), short: sum(all.filter((c) => c.term === "short")), long: sum(all.filter((c) => c.term === "long")) };
+  const btn = (on) => "rounded-md px-2.5 py-1 text-xs font-medium " + (on ? "bg-indigo-500 text-white" : "text-slate-300 hover:bg-slate-700");
+  return (
+    <Card className="p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="flex items-center gap-2 text-sm font-semibold text-white"><Icon name="History" size={15} className="text-indigo-300" />Trade history</h3>
+        <div className="flex rounded-lg bg-slate-900/70 p-0.5">{[["all", "All"], ["short", "Short-term"], ["long", "Long-term"]].map(([k, l]) => <button key={k} type="button" onClick={() => setFilter(k)} className={btn(filter === k)}>{l} <span className="opacity-70">{S[k].n}</span></button>)}</div>
+      </div>
+      {closed.length === 0 ? (
+        <p className="mt-3 text-sm text-slate-400">No sold trades yet. When you sell something, tap <span className="font-semibold text-emerald-300">Sold</span> next to it in Holdings and it's saved here with its profit or loss.</p>
+      ) : (
+        <>
+          <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div><div className="text-[11px] text-slate-400">Total profit / loss</div><div className={"text-lg font-bold tabular-nums " + tone(S[filter].pl)}>{usd(S[filter].pl)}</div></div>
+            <div><div className="text-[11px] text-slate-400">Trades that won</div><div className="text-lg font-bold tabular-nums text-white">{Math.round(S[filter].win * 100)}%</div><div className="text-[11px] text-slate-500">of {S[filter].n}</div></div>
+            <div><div className="text-[11px] text-slate-400">Average win</div><div className="font-semibold tabular-nums text-emerald-300">{S[filter].avgWin != null ? spct(S[filter].avgWin) : "—"}</div></div>
+            <div><div className="text-[11px] text-slate-400">Average loss</div><div className="font-semibold tabular-nums text-rose-300">{S[filter].avgLoss != null ? spct(S[filter].avgLoss) : "—"}</div></div>
+          </div>
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full min-w-[640px] text-xs">
+              <thead><tr className="text-left text-slate-400">{["Stock", "Type", "Bought", "Sold", "Held", "Shares", "Profit / loss", ""].map((h, i) => <th key={i} className={"px-2 py-1.5 font-medium" + (i >= 5 && i < 7 ? " text-right" : "")}>{h}</th>)}</tr></thead>
+              <tbody>
+                {rows.map((c) => (
+                  <tr key={c.id} className="border-t border-slate-700/50 align-top">
+                    <td className="px-2 py-2 font-semibold text-white">{c.ticker}</td>
+                    <td className="px-2 py-2"><span className={"rounded px-1.5 py-0.5 text-[11px] font-medium " + (c.term === "short" ? "bg-amber-500/15 text-amber-300" : "bg-indigo-500/15 text-indigo-300")}>{c.term === "short" ? "Short" + (c.setup && SETUPS[c.setup] ? " · " + SETUPS[c.setup].label.split(" ")[0] : "") : "Long"}</span></td>
+                    <td className="px-2 py-2 tabular-nums text-slate-300">{editId === c.id ? <input type="date" defaultValue={c.buyDate || ""} onChange={(e) => onUpdate(c.id, { buyDate: e.target.value || null })} className="rounded border border-slate-600 bg-slate-900 px-1 py-0.5 text-slate-100" /> : (c.buyDate ? fmtDate(c.buyDate) : "—")}<div className="text-slate-500">{usd(c.buyPrice, 2)}</div></td>
+                    <td className="px-2 py-2 tabular-nums text-slate-300">{editId === c.id ? <input type="number" step="any" defaultValue={c.sellPrice} onChange={(e) => Number(e.target.value) > 0 && onUpdate(c.id, { sellPrice: Number(e.target.value) })} className="w-20 rounded border border-slate-600 bg-slate-900 px-1 py-0.5 text-right text-slate-100" /> : fmtDate(c.sellDate)}<div className="text-slate-500">{editId === c.id ? "" : usd(c.sellPrice, 2)}</div></td>
+                    <td className="px-2 py-2 tabular-nums text-slate-400">{c.held != null ? c.held + "d" : "—"}</td>
+                    <td className="px-2 py-2 text-right tabular-nums text-slate-300">{Math.round(c.shares * 10000) / 10000}</td>
+                    <td className={"px-2 py-2 text-right font-semibold tabular-nums " + tone(c.pl)}>{usd(c.pl)}<div className="text-[11px] font-normal opacity-80">{spct(c.plPct)}</div></td>
+                    <td className="whitespace-nowrap px-2 py-2 text-right">
+                      <button type="button" onClick={() => setEditId(editId === c.id ? null : c.id)} aria-label={"Edit " + c.ticker + " trade"} className="rounded p-1 text-slate-400 hover:bg-slate-700 hover:text-white"><Icon name={editId === c.id ? "Check" : "Pencil"} size={13} /></button>
+                      <button type="button" onClick={() => onDelete(c.id)} aria-label={"Delete " + c.ticker + " trade"} className="rounded p-1 text-slate-500 hover:bg-rose-500/15 hover:text-rose-400"><Icon name="Trash2" size={13} /></button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </Card>
+  );
+}
+
 /* ===================== Advanced: portfolio projection ===================== */
 function useWidth(ref, fallback = 640) {
   const [w, setW] = useState(fallback);
@@ -1044,7 +1103,7 @@ function OpenTrades({ trades, priceBook, onClose, byTicker = {} }) {
                 <td className="px-3 py-2.5 text-right tabular-nums text-slate-200">{now ? px(now) : "—"}</td>
                 <td className={"px-3 py-2.5 text-right tabular-nums " + tone(pl)}>{pl == null ? "—" : spct(pl)}</td>
                 <td className="px-3 py-2.5"><span className={"rounded-md px-2 py-0.5 text-xs font-semibold " + status[1]}>{status[0]}</span></td>
-                <td className="px-3 py-2.5 text-right"><button type="button" onClick={() => onClose(t.id)} className="text-xs text-slate-400 hover:text-white" title="Remove once you've sold">Sold / remove</button></td>
+                <td className="px-3 py-2.5 text-right"><button type="button" onClick={() => onClose(t.id)} className="text-xs text-slate-400 hover:text-white" title="Stops tracking it as a short-term trade. To save a sale in your trade history, tap Sold next to it in Portfolio → Holdings.">Stop tracking</button></td>
               </tr>
             );
           })}
@@ -1626,8 +1685,35 @@ function TermToggle({ r, onAddTrade, onCloseTrade, onUpdateTrade, onMarkLong }) 
   );
 }
 
-function HoldingRow({ r, onOpen, onSave, onDelete, onAddTrade, onCloseTrade, onUpdateTrade, onMarkLong, shortBy = {} }) {
+/** "I sold it": how many shares, at what price, on what day → saved to your trade history. */
+function SellForm({ r, onSell, onClose }) {
+  const [sh, setSh] = useState(String(r.shares));
+  const [price, setPrice] = useState(r.price ? String(Math.round(r.price * 100) / 100) : "");
+  const [date, setDate] = useState(todayISO());
+  const n = Number(sh), p = Number(price);
+  const ok = n > 0 && n <= r.shares + 1e-9 && p > 0 && date;
+  const pl = ok ? (p - r.cost) * n : null;
+  return (
+    <div className="absolute right-2 top-full z-30 mt-1 w-64 space-y-2 rounded-lg border border-slate-600 bg-slate-800 p-3 text-left text-xs shadow-2xl">
+      <div className="text-sm font-semibold text-white">Sold {r.ticker}</div>
+      <label className="flex items-center justify-between gap-2 text-slate-300">Shares sold
+        <input type="number" step="any" min="0" max={r.shares} value={sh} onChange={(e) => setSh(e.target.value)} className="w-24 rounded border border-slate-600 bg-slate-900 px-2 py-1 text-right text-slate-100" /></label>
+      <label className="flex items-center justify-between gap-2 text-slate-300">Sell price
+        <input type="number" step="any" min="0" value={price} onChange={(e) => setPrice(e.target.value)} className="w-24 rounded border border-slate-600 bg-slate-900 px-2 py-1 text-right text-slate-100" /></label>
+      <label className="flex items-center justify-between gap-2 text-slate-300">Date
+        <input type="date" value={date} max={todayISO()} onChange={(e) => setDate(e.target.value)} className="rounded border border-slate-600 bg-slate-900 px-1 py-1 text-slate-100" /></label>
+      {pl != null && <div className={"text-right font-semibold " + tone(pl)}>{pl >= 0 ? "Profit " : "Loss "}{usd(Math.abs(pl))} ({spct(p / r.cost - 1)})</div>}
+      <div className="flex justify-end gap-2 pt-1">
+        <button type="button" onClick={onClose} className="rounded px-2 py-1 text-slate-300 hover:bg-slate-700">Cancel</button>
+        <button type="button" disabled={!ok} onClick={() => { onSell(r.id, { shares: n, price: p, date }); onClose(); }} className="rounded bg-emerald-500 px-2.5 py-1 font-semibold text-slate-900 disabled:opacity-40">Save sale</button>
+      </div>
+    </div>
+  );
+}
+
+function HoldingRow({ r, onOpen, onSave, onDelete, onAddTrade, onCloseTrade, onUpdateTrade, onMarkLong, onSell, shortBy = {} }) {
   const [editing, setEditing] = useState(false);
+  const [selling, setSelling] = useState(false);
   const [sh, setSh] = useState(String(r.shares));
   const [c, setC] = useState(String(r.cost));
   const cash = r.ticker === "CASH";
@@ -1671,10 +1757,12 @@ function HoldingRow({ r, onOpen, onSave, onDelete, onAddTrade, onCloseTrade, onU
           </>
         ) : (
           <>
+            {r.ticker !== "CASH" && onSell && <button type="button" onClick={() => setSelling(!selling)} aria-label={"Sold " + r.ticker} title="I sold it (saved to your trade history)" className="rounded px-1.5 py-0.5 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/15">Sold</button>}
             <button type="button" onClick={begin} aria-label={"Edit " + r.ticker} className="rounded p-1 text-slate-400 hover:bg-slate-700 hover:text-white"><Icon name="Pencil" size={15} /></button>
-            <button type="button" onClick={() => onDelete(r.id)} aria-label={"Delete " + r.ticker} className="rounded p-1 text-slate-500 hover:bg-rose-500/15 hover:text-rose-400"><Icon name="Trash2" size={15} /></button>
+            <button type="button" onClick={() => onDelete(r.id)} aria-label={"Delete " + r.ticker} title="Delete (for mistakes; not saved to history)" className="rounded p-1 text-slate-500 hover:bg-rose-500/15 hover:text-rose-400"><Icon name="Trash2" size={15} /></button>
           </>
         )}
+        {selling && <SellForm r={r} onSell={onSell} onClose={() => setSelling(false)} />}
       </td>
     </tr>
   );
@@ -1762,6 +1850,7 @@ function PortfolioTab({ scored, byTicker, priceBook, pf, a, onOpen, shortItems =
       </div>
       <HoldingForm byTicker={byTicker} scored={scored} priceBook={priceBook} onAdd={addHolding} shortItems={shortItems} trades={pf.trades} onAddTrade={pf.addTrade} />
       <SyncCard sync={sync} />
+      <TradeHistory closed={pf.closed || []} onUpdate={pf.updateClosed} onDelete={pf.deleteClosed} />
       <ProjectionCard a={a} priceBook={priceBook} history={pf.history || []} />
       <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-2">
         <AllocationChart sectors={a.sectors} total={a.total} />
@@ -1781,7 +1870,7 @@ function PortfolioTab({ scored, byTicker, priceBook, pf, a, onOpen, shortItems =
               <th className="relative px-3 py-2.5"><span className="sr-only">Actions</span></th>
             </tr></thead>
             <tbody>
-              {rows.map((r) => <HoldingRow key={r.id} r={r} onOpen={onOpen} onSave={updateHolding} onDelete={deleteHolding} onAddTrade={(t) => { pf.addTrade(t); const h = pf.holdings.find((x) => x.ticker === t.ticker); if (h && h.term) pf.updateHolding(h.id, { term: null }); }} onCloseTrade={pf.closeTrade} onUpdateTrade={pf.updateTrade} onMarkLong={(id) => pf.updateHolding(id, { term: "long" })} shortBy={shortBy} />)}
+              {rows.map((r) => <HoldingRow key={r.id} r={r} onOpen={onOpen} onSave={updateHolding} onDelete={deleteHolding} onAddTrade={(t) => { pf.addTrade(t); const h = pf.holdings.find((x) => x.ticker === t.ticker); if (h && h.term) pf.updateHolding(h.id, { term: null }); }} onCloseTrade={pf.closeTrade} onUpdateTrade={pf.updateTrade} onMarkLong={(id) => pf.updateHolding(id, { term: "long" })} onSell={pf.sellHolding} shortBy={shortBy} />)}
               {rows.length === 0 && <tr><td colSpan={10} className="p-8 text-center text-slate-400">No positions yet. Add one above.</td></tr>}
             </tbody>
           </table>

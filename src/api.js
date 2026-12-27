@@ -218,6 +218,11 @@ function loadHoldings() {
 
 const UPDATED_KEY = "wealth-engine-portfolio-updated";
 const TRADES_KEY = "wealth-engine-trades-v1";
+const CLOSED_KEY = "wealth-engine-closed-v1";
+// Sold positions: { id, ticker, term: "short"|"long", setup, buyDate, sellDate, shares, buyPrice, sellPrice, note }.
+const cleanClosed = (list) => (Array.isArray(list) ? list : []).filter((c) => c && c.ticker && c.sellDate && c.shares > 0)
+  .map((c) => ({ ...c, ticker: String(c.ticker).toUpperCase(), shares: Number(c.shares), buyPrice: Number(c.buyPrice) || 0, sellPrice: Number(c.sellPrice) || 0 }));
+const loadClosed = () => { try { return cleanClosed(JSON.parse(lsGet(CLOSED_KEY) || "[]")); } catch (e) { return []; } };
 const SYNC_KEY = "wealth-engine-sync-code";
 const HISTORY_KEY = "wealth-engine-value-history-v1";
 // Daily portfolio value, [{ d: "YYYY-MM-DD", v: 1234.56 }]. Kept apart from holdings (it never bumps updatedAt),
@@ -239,7 +244,7 @@ const syncClient = createSyncClient(SYNC_CONFIG);
  * kept the same on every device through Supabase (see lib/sync.js).
  */
 export function usePortfolio() {
-  const [state, setState] = useState(() => ({ holdings: loadHoldings(), trades: loadTrades(), updatedAt: lsGet(UPDATED_KEY), local: false }));
+  const [state, setState] = useState(() => ({ holdings: loadHoldings(), trades: loadTrades(), closed: loadClosed(), updatedAt: lsGet(UPDATED_KEY), local: false }));
   const [code, setCode] = useState(() => lsGet(SYNC_KEY));
   const [sync, setSync] = useState({ status: lsGet(SYNC_KEY) ? "syncing" : "off", at: null, error: null, note: null });
   const stateRef = useRef(state);
@@ -260,6 +265,7 @@ export function usePortfolio() {
   useEffect(() => {
     lsSet(STORE_KEY, JSON.stringify(state.holdings));
     lsSet(TRADES_KEY, JSON.stringify(state.trades || []));
+    lsSet(CLOSED_KEY, JSON.stringify(state.closed || []));
     lsSet(UPDATED_KEY, state.updatedAt);
   }, [state]);
 
@@ -269,6 +275,26 @@ export function usePortfolio() {
   const addTrade = useCallback((t) => editTrades((prev) => [...prev, { id: newId(), ...t }]), [editTrades]);
   const closeTrade = useCallback((id) => editTrades((prev) => prev.filter((t) => t.id !== id)), [editTrades]);
   const updateTrade = useCallback((id, patch) => editTrades((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t))), [editTrades]);
+  /**
+   * You sold some or all of a holding: save it in your trade history, lower or remove the holding, and end its
+   * short-term trade once it's fully sold. One change, so history, holdings and trades never disagree.
+   */
+  const sellHolding = useCallback((id, { shares, price, date }) => setState((s) => {
+    const h = s.holdings.find((x) => x.id === id);
+    if (!h || !(shares > 0) || !(price > 0)) return s;
+    const sold = Math.min(shares, h.shares);
+    const trade = (s.trades || []).find((t) => t.ticker === h.ticker);
+    const entry = { id: newId(), ticker: h.ticker, term: trade ? "short" : "long", setup: trade ? trade.setup : null,
+      buyDate: (trade && trade.date) || h.added || null, sellDate: date, shares: sold, buyPrice: h.cost, sellPrice: price };
+    const left = h.shares - sold;
+    const holdings = left > 1e-9 ? s.holdings.map((x) => (x.id === id ? { ...x, shares: left } : x)) : s.holdings.filter((x) => x.id !== id);
+    const trades = left > 1e-9 ? s.trades || [] : (s.trades || []).filter((t) => t.ticker !== h.ticker);
+    return { ...s, holdings, trades, closed: [...(s.closed || []), entry], updatedAt: new Date().toISOString(), local: true };
+  }), []);
+  const editClosed = useCallback((fn) => setState((s) => ({ ...s, closed: fn(s.closed || []), updatedAt: new Date().toISOString(), local: true })), []);
+  const updateClosed = useCallback((id, patch) => editClosed((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c))), [editClosed]);
+  const deleteClosed = useCallback((id) => editClosed((prev) => prev.filter((c) => c.id !== id)), [editClosed]);
+  const addClosed = useCallback((c) => editClosed((prev) => [...prev, { id: newId(), ...c }]), [editClosed]);
   const addHolding = useCallback(({ ticker, shares, cost, term }) => edit((prev) => {
     const i = prev.findIndex((h) => h.ticker === ticker);
     if (i < 0) return [...prev, { id: newId(), ticker, shares, cost: ticker === "CASH" ? 1 : cost, added: new Date().toISOString().slice(0, 10), ...(term ? { term } : {}) }];
@@ -286,7 +312,7 @@ export function usePortfolio() {
     if (remote.data.history) setHistory((h) => mergeHistory(h, remote.data.history));
     const mine = stateRef.current.updatedAt ? Date.parse(stateRef.current.updatedAt) : 0;
     if (Date.parse(remote.updated_at) > mine) {
-      setState({ holdings: cleanHoldings(remote.data.holdings), trades: cleanTrades(remote.data.trades), updatedAt: remote.updated_at, local: false });
+      setState({ holdings: cleanHoldings(remote.data.holdings), trades: cleanTrades(remote.data.trades), closed: cleanClosed(remote.data.closed), updatedAt: remote.updated_at, local: false });
       return true;
     }
     return false;
@@ -299,7 +325,7 @@ export function usePortfolio() {
       if (remote) applyRemote(remote);
       else { // nothing saved under this code yet → upload this device's portfolio
         const s = stateRef.current;
-        await syncClient.save(c, { holdings: s.holdings, trades: s.trades || [], history: historyRef.current }, s.updatedAt || new Date().toISOString());
+        await syncClient.save(c, { holdings: s.holdings, trades: s.trades || [], closed: s.closed || [], history: historyRef.current }, s.updatedAt || new Date().toISOString());
       }
       setSync((x) => ({ ...x, status: "synced", at: new Date(), error: null }));
     } catch (e) { setSync((x) => ({ ...x, status: "error", error: e.message })); }
@@ -311,7 +337,7 @@ export function usePortfolio() {
     setSync((x) => ({ ...x, status: "syncing" }));
     const t = setTimeout(async () => {
       try {
-        const stored = await syncClient.save(code, { holdings: state.holdings, trades: state.trades || [], history: historyRef.current }, state.updatedAt);
+        const stored = await syncClient.save(code, { holdings: state.holdings, trades: state.trades || [], closed: state.closed || [], history: historyRef.current }, state.updatedAt);
         if (stored) applyRemote(stored); // another device edited later → take theirs
         setSync((x) => ({ ...x, status: "synced", at: new Date(), error: null }));
       } catch (e) { setSync((x) => ({ ...x, status: "error", error: e.message })); }
@@ -363,6 +389,7 @@ export function usePortfolio() {
   return {
     holdings: state.holdings, addHolding, updateHolding, deleteHolding, resetPortfolio,
     trades: state.trades || [], addTrade, closeTrade, updateTrade,
+    closed: state.closed || [], sellHolding, updateClosed, deleteClosed, addClosed,
     history, recordValue,
     sync: { available: !!syncClient, code, link: syncLink, ...sync, start: startSync, join: joinSync, stop: stopSync, refresh: () => pull(code) },
   };
