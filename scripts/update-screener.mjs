@@ -123,6 +123,13 @@ let ranks = { mom12: {}, mom6: {} };
 let spyMom3 = null;
 if (P.yahoo) {
   universe = await loadUniverse({ extra: [...watchlist, ...list(env.EXTRA_TICKERS)], fallback: mockData.stocks, broad: env.BROAD !== "off", smallCaps: env.SMALL_CAPS === "on" }); // small caps lost money in the short-term backtest: off unless asked
+  // Nasdaq's full list unavailable (only ~560 S&P names came back)? Scan every stock earlier runs already know instead.
+  if (env.BROAD !== "off" && universe.length < 1000 && pool.stocks.length > universe.length) {
+    const have = new Set(universe.map((u) => u.ticker));
+    const extraKnown = pool.stocks.filter((r) => r.ticker && !have.has(r.ticker) && !r.fund).map((r) => ({ ticker: r.ticker, name: r.name || r.ticker, sector: r.sector || "Other" }));
+    universe = universe.concat(extraKnown);
+    console.log(`Nasdaq list unavailable: added ${extraKnown.length} stocks known from earlier runs (scanning ${universe.length}).`);
+  }
   universe.forEach((u) => { if (!baseByTicker[u.ticker]) baseByTicker[u.ticker] = { name: u.name, sector: u.sector }; });
   console.log(`Market scan: ${universe.length} stocks…`);
   let done = 0, failedScan = 0;

@@ -49,6 +49,21 @@ async function paceFinnhub() {
   if (at > now) await new Promise((r) => setTimeout(r, at - now));
 }
 
+/**
+ * fetch with a time limit. Since Dec 2026 some Nasdaq requests from GitHub's servers hang ~60s before failing; one
+ * stuck request every few stocks pushed the nightly job past its limit. A stuck request now fails fast instead.
+ */
+export async function fetchT(url, init = {}, ms = 15000) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error("timeout")), ms);
+  const outer = init.signal;
+  const onAbort = () => ac.abort(outer.reason);
+  if (outer) { if (outer.aborted) ac.abort(outer.reason); else outer.addEventListener("abort", onAbort, { once: true }); }
+  try { return await fetch(url, { ...init, signal: ac.signal }); }
+  catch (e) { if (ac.signal.aborted && !(outer && outer.aborted)) throw new ProviderError("timed out after " + Math.round(ms / 1000) + "s"); throw e; }
+  finally { clearTimeout(timer); if (outer) outer.removeEventListener("abort", onAbort); }
+}
+
 async function getJSON(url, { cache, cacheKey, ttlMs, signal }) {
   if (cache && cacheKey) {
     const hit = cache.get(cacheKey);
@@ -58,7 +73,7 @@ async function getJSON(url, { cache, cacheKey, ttlMs, signal }) {
   let res;
   for (let attempt = 0; attempt < (isFh ? 3 : 1); attempt++) {
     if (isFh) await paceFinnhub();
-    res = await fetch(url, { signal, headers: { Accept: "application/json" } });
+    res = await fetchT(url, { signal, headers: { Accept: "application/json" } }, 15000);
     if (res.status !== 429 || !isFh) break;
     await new Promise((r) => setTimeout(r, 15000 * (attempt + 1)));
   }
@@ -182,9 +197,9 @@ export function createProviders(keys, opts = {}) {
       yLast = Date.now();
       let res;
       for (let attempt = 0; attempt < 3; attempt++) {
-        res = await fetch(`${YAHOO}/${encodeURIComponent(dash(t))}?range=1y&interval=1d`, {
+        res = await fetchT(`${YAHOO}/${encodeURIComponent(dash(t))}?range=1y&interval=1d`, {
           signal, headers: { "User-Agent": "Mozilla/5.0 (compatible; wealth-engine-screener/1.0)", Accept: "application/json" },
-        });
+        }, 20000);
         if (res.status !== 429) break;
         await new Promise((r) => setTimeout(r, 5000 * (attempt + 1)));
       }
@@ -208,21 +223,31 @@ export function createProviders(keys, opts = {}) {
    * Nasdaq.com data API: analyst price targets + buy/hold/sell counts, forward PEG and P/E (Zacks consensus),
    * market cap, and annual financial statements — free, no key (unofficial; Node only, browsers are blocked by CORS).
    */
-  let nqLast = 0;
+  let nqLast = 0, nqChain = Promise.resolve(), nqTimeouts = 0, nqOk = 0;
   const NQ_HEADERS = { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36",
     Accept: "application/json, text/plain, */*", Origin: "https://www.nasdaq.com", Referer: "https://www.nasdaq.com/" };
+  const NQ_GAP = opts.nasdaqGapMs ?? 400;
   const nqGet = async (path, key) => {
     const hit = cache.get(key);
     if (hit !== undefined) return hit;
-    const wait = (opts.nasdaqGapMs ?? 250) - (Date.now() - nqLast);
-    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-    nqLast = Date.now();
+    // Too many stuck requests in one run: stop asking Nasdaq; stocks keep their last good numbers (carried for 7 days).
+    if (nqTimeouts >= 40 && nqTimeouts > nqOk / 4) throw new ProviderError("nasdaq paused for this run (too many timeouts)");
+    // One request at a time, spaced out (parallel bursts seem to trigger Nasdaq's throttling).
+    const turn = nqChain.then(async () => {
+      const wait = NQ_GAP - (Date.now() - nqLast);
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      nqLast = Date.now();
+    });
+    nqChain = turn.catch(() => {});
+    await turn;
     let res;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      res = await fetch("https://api.nasdaq.com/api/" + path, { signal, headers: NQ_HEADERS });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try { res = await fetchT("https://api.nasdaq.com/api/" + path, { signal, headers: NQ_HEADERS }, 10000); }
+      catch (e) { if (/timed out/.test(e.message)) { nqTimeouts++; if (attempt === 0) continue; } throw e; }
       if (res.status !== 429 && res.status < 500) break;
       await new Promise((r) => setTimeout(r, 4000 * (attempt + 1)));
     }
+    if (res.ok) nqOk++;
     if (!res.ok) throw new ProviderError("nasdaq HTTP " + res.status);
     const j = await res.json();
     const data = j && j.data ? j.data : null; // null = "No record found" (ETFs, funds, new listings)

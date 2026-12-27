@@ -69,8 +69,16 @@ const NOT_COMMON = /warrant|\bright(s)?\b|\bunits?\b|preferred|depositary shares
 
 /** Every US-listed common stock above a size and price floor, from Nasdaq's free screener (NYSE, Nasdaq, AMEX). */
 export async function loadListedStocks({ fetchImpl = fetch, minCap = 2e9, minPrice = 5 } = {}) {
-  const res = await fetchImpl(NASDAQ_SCREENER, { headers: NQ_HEADERS });
-  if (!res.ok) throw new Error("HTTP " + res.status);
+  // The full list is a big download and Nasdaq sometimes leaves it hanging: time-limit each try, try 3 times.
+  let res, lastErr;
+  for (let attempt = 0; attempt < 3 && !res; attempt++) {
+    const ac = new AbortController(), timer = setTimeout(() => ac.abort(), 45000);
+    try { const r = await fetchImpl(NASDAQ_SCREENER, { headers: NQ_HEADERS, signal: ac.signal }); if (r.ok) res = r; else lastErr = new Error("HTTP " + r.status); }
+    catch (e) { lastErr = new Error(ac.signal.aborted ? "timed out" : e.message); }
+    finally { clearTimeout(timer); }
+    if (!res && attempt < 2) await new Promise((r) => setTimeout(r, 5000 * (attempt + 1)));
+  }
+  if (!res) throw lastErr || new Error("unavailable");
   const j = await res.json();
   const rows = (j && j.data && (j.data.rows || (j.data.table && j.data.table.rows))) || [];
   const out = [];
