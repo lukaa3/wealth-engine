@@ -44,5 +44,7 @@ export function createSyncClient({ url, key }) {
     load: (code) => rpc("get_portfolio", { p_code: code }),
     /** Saves if this edit is newer than what's stored; returns what's stored afterwards. */
     save: (code, data, updatedAt) => rpc("save_portfolio", { p_code: code, p_data: data, p_updated_at: updatedAt }),
+    /** Robinhood trades the Gmail script sent in (supabase/broker-fills.sql) → [{ id, side, ticker, shares, price, date }]. */
+    fills: (code) => rpc("get_fills", { p_code: code }),
   };
 }

@@ -14,6 +14,7 @@ import { createProviders, createCache } from "./lib/providers.js";
 import { buildLiveUniverse, buildLiveAnalystFeed, buildLiveInsider } from "./lib/liveData.js";
 import { rowToStock, rowToAction, rowToInsider } from "./lib/schema.js";
 import { createSyncClient, newSyncCode, normalizeSyncCode } from "./lib/sync.js";
+import { applyFillsTo } from "./lib/robinhood.js";
 
 export const TABLES = { screener: "screener_metrics", analyst: "analyst_actions", insider: "insider_transactions" };
 const SAMPLE_TICKERS = mockData.stocks.map((s) => s.ticker);
@@ -222,6 +223,9 @@ const CLOSED_KEY = "wealth-engine-closed-v1";
 // Sold positions: { id, ticker, term: "short"|"long", setup, buyDate, sellDate, shares, buyPrice, sellPrice, note }.
 const cleanClosed = (list) => (Array.isArray(list) ? list : []).filter((c) => c && c.ticker && c.sellDate && c.shares > 0)
   .map((c) => ({ ...c, ticker: String(c.ticker).toUpperCase(), shares: Number(c.shares), buyPrice: Number(c.buyPrice) || 0, sellPrice: Number(c.sellPrice) || 0 }));
+const FILLS_KEY = "wealth-engine-fills-v1";
+const cleanFills = (list) => (Array.isArray(list) ? list : []).filter((x) => typeof x === "string").slice(-600);
+const loadFills = () => { try { return cleanFills(JSON.parse(lsGet(FILLS_KEY) || "[]")); } catch (e) { return []; } };
 const loadClosed = () => { try { return cleanClosed(JSON.parse(lsGet(CLOSED_KEY) || "[]")); } catch (e) { return []; } };
 const SYNC_KEY = "wealth-engine-sync-code";
 const HISTORY_KEY = "wealth-engine-value-history-v1";
@@ -236,7 +240,7 @@ const loadTrades = () => { try { const t = JSON.parse(lsGet(TRADES_KEY) || "[]")
 const cleanTrades = (list) => (Array.isArray(list) ? list : []).filter((t) => t && t.ticker && t.date).map((t) => ({ ...t, ticker: String(t.ticker).toUpperCase() }));
 const cleanHoldings = (list) => (Array.isArray(list) ? list : []).filter((h) => h && h.ticker)
   .map((h) => ({ id: h.id || newId(), ticker: String(h.ticker).toUpperCase(), shares: Number(h.shares) || 0, cost: Number(h.cost) || 0,
-    ...(h.term ? { term: h.term } : {}), ...(h.added ? { added: h.added } : {}) })); // term: "long" = you chose long-term
+    ...(h.term ? { term: h.term } : {}), ...(h.added ? { added: h.added } : {}), ...(h.fill ? { fill: true } : {}) })); // term: "long" = you chose long-term
 const syncClient = createSyncClient(SYNC_CONFIG);
 
 /**
@@ -244,8 +248,9 @@ const syncClient = createSyncClient(SYNC_CONFIG);
  * kept the same on every device through Supabase (see lib/sync.js).
  */
 export function usePortfolio() {
-  const [state, setState] = useState(() => ({ holdings: loadHoldings(), trades: loadTrades(), closed: loadClosed(), updatedAt: lsGet(UPDATED_KEY), local: false }));
+  const [state, setState] = useState(() => ({ holdings: loadHoldings(), trades: loadTrades(), closed: loadClosed(), fills: loadFills(), updatedAt: lsGet(UPDATED_KEY), local: false }));
   const [code, setCode] = useState(() => lsGet(SYNC_KEY));
+  const [lastFill, setLastFill] = useState(null);
   const [sync, setSync] = useState({ status: lsGet(SYNC_KEY) ? "syncing" : "off", at: null, error: null, note: null });
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -266,6 +271,7 @@ export function usePortfolio() {
     lsSet(STORE_KEY, JSON.stringify(state.holdings));
     lsSet(TRADES_KEY, JSON.stringify(state.trades || []));
     lsSet(CLOSED_KEY, JSON.stringify(state.closed || []));
+    lsSet(FILLS_KEY, JSON.stringify(state.fills || []));
     lsSet(UPDATED_KEY, state.updatedAt);
   }, [state]);
 
@@ -312,7 +318,7 @@ export function usePortfolio() {
     if (remote.data.history) setHistory((h) => mergeHistory(h, remote.data.history));
     const mine = stateRef.current.updatedAt ? Date.parse(stateRef.current.updatedAt) : 0;
     if (Date.parse(remote.updated_at) > mine) {
-      setState({ holdings: cleanHoldings(remote.data.holdings), trades: cleanTrades(remote.data.trades), closed: cleanClosed(remote.data.closed), updatedAt: remote.updated_at, local: false });
+      setState({ holdings: cleanHoldings(remote.data.holdings), trades: cleanTrades(remote.data.trades), closed: cleanClosed(remote.data.closed), fills: cleanFills(remote.data.fills), updatedAt: remote.updated_at, local: false });
       return true;
     }
     return false;
@@ -323,9 +329,14 @@ export function usePortfolio() {
     try {
       const remote = await syncClient.load(c);
       if (remote) applyRemote(remote);
-      else { // nothing saved under this code yet → upload this device's portfolio
+      if (remote) { // Robinhood trades from the Gmail script (no-op until supabase/broker-fills.sql is set up)
+        try {
+          const fills = await syncClient.fills(c);
+          if (Array.isArray(fills) && fills.length) { setState((s) => applyFillsTo(s, fills, newId)); setLastFill(fills[fills.length - 1]); }
+        } catch (e) { /* not set up yet */ }
+      } else { // nothing saved under this code yet → upload this device's portfolio
         const s = stateRef.current;
-        await syncClient.save(c, { holdings: s.holdings, trades: s.trades || [], closed: s.closed || [], history: historyRef.current }, s.updatedAt || new Date().toISOString());
+        await syncClient.save(c, { holdings: s.holdings, trades: s.trades || [], closed: s.closed || [], fills: s.fills || [], history: historyRef.current }, s.updatedAt || new Date().toISOString());
       }
       setSync((x) => ({ ...x, status: "synced", at: new Date(), error: null }));
     } catch (e) { setSync((x) => ({ ...x, status: "error", error: e.message })); }
@@ -337,7 +348,7 @@ export function usePortfolio() {
     setSync((x) => ({ ...x, status: "syncing" }));
     const t = setTimeout(async () => {
       try {
-        const stored = await syncClient.save(code, { holdings: state.holdings, trades: state.trades || [], closed: state.closed || [], history: historyRef.current }, state.updatedAt);
+        const stored = await syncClient.save(code, { holdings: state.holdings, trades: state.trades || [], closed: state.closed || [], fills: state.fills || [], history: historyRef.current }, state.updatedAt);
         if (stored) applyRemote(stored); // another device edited later → take theirs
         setSync((x) => ({ ...x, status: "synced", at: new Date(), error: null }));
       } catch (e) { setSync((x) => ({ ...x, status: "error", error: e.message })); }
@@ -391,6 +402,6 @@ export function usePortfolio() {
     trades: state.trades || [], addTrade, closeTrade, updateTrade,
     closed: state.closed || [], sellHolding, updateClosed, deleteClosed, addClosed,
     history, recordValue,
-    sync: { available: !!syncClient, code, link: syncLink, ...sync, start: startSync, join: joinSync, stop: stopSync, refresh: () => pull(code) },
+    sync: { available: !!syncClient, code, link: syncLink, lastFill, ...sync, start: startSync, join: joinSync, stop: stopSync, refresh: () => pull(code) },
   };
 }

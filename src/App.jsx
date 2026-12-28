@@ -8,7 +8,8 @@ import { SECTORS, SECTOR_COLORS, SOURCE_URLS, insiderSourceUrl } from "./mockDat
 import { LIMITS, FACTORS, HORIZON_INFO, UNMANAGED_SECTORS, scoreUniverse, analyzePortfolio, suggestedSize, nextCheckup, inCheckupWindow } from "./scoring.js";
 import { SETUPS, RULED_OUT, tradePlanFor, shortStrength, addTradingDays } from "./lib/shortterm.js";
 import { useScreenerData, useAnalystFeed, useInsiderActivity, useScan, useShort, usePortfolio, useSettings, clearLiveCache } from "./api.js";
-import { DEFAULT_SETTINGS } from "./config.js";
+import { DEFAULT_SETTINGS, SYNC_CONFIG } from "./config.js";
+import { robinhoodScript, ROBINHOOD_MANIFEST } from "./lib/robinhood.js";
 import { ruleSummary, PROMPT_VERSION } from "./lib/ai.js";
 import { updateAdvice, tierOf } from "./lib/updates.js";
 import { projectPortfolio, ASSUME, PROJ_HORIZONS } from "./lib/projection.js";
@@ -228,14 +229,16 @@ const daysBetween = (a, b) => (a && b ? Math.max(0, Math.round((Date.parse(b) - 
 function TradeHistory({ closed, onUpdate, onDelete }) {
   const [filter, setFilter] = useState("all");
   const [editId, setEditId] = useState(null);
-  const rows = closed.map((c) => ({ ...c, pl: (c.sellPrice - c.buyPrice) * c.shares, plPct: c.buyPrice ? c.sellPrice / c.buyPrice - 1 : 0, held: daysBetween(c.buyDate, c.sellDate) }))
+  const withPl = (c) => ({ ...c, pl: c.buyPrice > 0 ? (c.sellPrice - c.buyPrice) * c.shares : null, plPct: c.buyPrice > 0 ? c.sellPrice / c.buyPrice - 1 : null });
+  const rows = closed.map((c) => ({ ...withPl(c), held: daysBetween(c.buyDate, c.sellDate) }))
     .filter((c) => filter === "all" || c.term === filter).sort((a, b) => (b.sellDate || "").localeCompare(a.sellDate || ""));
-  const sum = (list) => {
+  const sum = (all) => {
+    const list = all.filter((c) => c.pl != null);
     const wins = list.filter((c) => c.pl > 0), losses = list.filter((c) => c.pl <= 0);
-    return { n: list.length, pl: list.reduce((a, c) => a + c.pl, 0), win: list.length ? wins.length / list.length : 0,
+    return { n: all.length, pl: list.reduce((a, c) => a + c.pl, 0), win: list.length ? wins.length / list.length : 0,
       avgWin: wins.length ? wins.reduce((a, c) => a + c.plPct, 0) / wins.length : null, avgLoss: losses.length ? losses.reduce((a, c) => a + c.plPct, 0) / losses.length : null };
   };
-  const all = closed.map((c) => ({ ...c, pl: (c.sellPrice - c.buyPrice) * c.shares, plPct: c.buyPrice ? c.sellPrice / c.buyPrice - 1 : 0 }));
+  const all = closed.map(withPl);
   const S = { all: sum(all), short: sum(all.filter((c) => c.term === "short")), long: sum(all.filter((c) => c.term === "long")) };
   const btn = (on) => "rounded-md px-2.5 py-1 text-xs font-medium " + (on ? "bg-indigo-500 text-white" : "text-slate-300 hover:bg-slate-700");
   return (
@@ -260,13 +263,13 @@ function TradeHistory({ closed, onUpdate, onDelete }) {
               <tbody>
                 {rows.map((c) => (
                   <tr key={c.id} className="border-t border-slate-700/50 align-top">
-                    <td className="px-2 py-2 font-semibold text-white">{c.ticker}</td>
+                    <td className="px-2 py-2 font-semibold text-white">{c.ticker}{c.fill && <div className="text-[10px] font-normal text-emerald-400/80" title="Added automatically from your Robinhood trade email">Robinhood</div>}</td>
                     <td className="px-2 py-2"><span className={"rounded px-1.5 py-0.5 text-[11px] font-medium " + (c.term === "short" ? "bg-amber-500/15 text-amber-300" : "bg-indigo-500/15 text-indigo-300")}>{c.term === "short" ? "Short" + (c.setup && SETUPS[c.setup] ? " · " + SETUPS[c.setup].label.split(" ")[0] : "") : "Long"}</span></td>
-                    <td className="px-2 py-2 tabular-nums text-slate-300">{editId === c.id ? <input type="date" defaultValue={c.buyDate || ""} onChange={(e) => onUpdate(c.id, { buyDate: e.target.value || null })} className="rounded border border-slate-600 bg-slate-900 px-1 py-0.5 text-slate-100" /> : (c.buyDate ? fmtDate(c.buyDate) : "—")}<div className="text-slate-500">{usd(c.buyPrice, 2)}</div></td>
+                    <td className="px-2 py-2 tabular-nums text-slate-300">{editId === c.id ? <input type="date" defaultValue={c.buyDate || ""} onChange={(e) => onUpdate(c.id, { buyDate: e.target.value || null })} className="rounded border border-slate-600 bg-slate-900 px-1 py-0.5 text-slate-100" /> : (c.buyDate ? fmtDate(c.buyDate) : "—")}<div className="text-slate-500">{editId === c.id ? <input type="number" step="any" defaultValue={c.buyPrice || ""} placeholder="Buy price" onChange={(e) => Number(e.target.value) > 0 && onUpdate(c.id, { buyPrice: Number(e.target.value) })} className="mt-1 w-20 rounded border border-slate-600 bg-slate-900 px-1 py-0.5 text-right text-slate-100" /> : c.buyPrice > 0 ? usd(c.buyPrice, 2) : <button type="button" onClick={() => setEditId(c.id)} className="text-amber-300 underline">add buy price</button>}</div></td>
                     <td className="px-2 py-2 tabular-nums text-slate-300">{editId === c.id ? <input type="number" step="any" defaultValue={c.sellPrice} onChange={(e) => Number(e.target.value) > 0 && onUpdate(c.id, { sellPrice: Number(e.target.value) })} className="w-20 rounded border border-slate-600 bg-slate-900 px-1 py-0.5 text-right text-slate-100" /> : fmtDate(c.sellDate)}<div className="text-slate-500">{editId === c.id ? "" : usd(c.sellPrice, 2)}</div></td>
                     <td className="px-2 py-2 tabular-nums text-slate-400">{c.held != null ? c.held + "d" : "—"}</td>
                     <td className="px-2 py-2 text-right tabular-nums text-slate-300">{Math.round(c.shares * 10000) / 10000}</td>
-                    <td className={"px-2 py-2 text-right font-semibold tabular-nums " + tone(c.pl)}>{usd(c.pl)}<div className="text-[11px] font-normal opacity-80">{spct(c.plPct)}</div></td>
+                    <td className={"px-2 py-2 text-right font-semibold tabular-nums " + (c.pl != null ? tone(c.pl) : "text-slate-500")}>{c.pl != null ? <>{usd(c.pl)}<div className="text-[11px] font-normal opacity-80">{spct(c.plPct)}</div></> : "—"}</td>
                     <td className="whitespace-nowrap px-2 py-2 text-right">
                       <button type="button" onClick={() => setEditId(editId === c.id ? null : c.id)} aria-label={"Edit " + c.ticker + " trade"} className="rounded p-1 text-slate-400 hover:bg-slate-700 hover:text-white"><Icon name={editId === c.id ? "Check" : "Pencil"} size={13} /></button>
                       <button type="button" onClick={() => onDelete(c.id)} aria-label={"Delete " + c.ticker + " trade"} className="rounded p-1 text-slate-500 hover:bg-rose-500/15 hover:text-rose-400"><Icon name="Trash2" size={13} /></button>
@@ -1808,9 +1811,38 @@ function SyncCard({ sync }) {
             <button type="button" onClick={sync.stop} className="rounded-lg px-3 py-2 text-sm text-slate-400 hover:text-white">Turn off on this device</button>
           </div>
           {show && <p className="break-all rounded-lg bg-slate-900 px-3 py-2 font-mono text-sm tracking-wider text-slate-100">{sync.code}</p>}
+          <RobinhoodSetup sync={sync} />
         </div>
       )}
     </Card>
+  );
+}
+
+/* Robinhood auto-sync: a Google script in your Gmail reads Robinhood's trade emails (no Robinhood login). */
+function RobinhoodSetup({ sync }) {
+  const [open, setOpen] = useState(false);
+  const [copied, setCopied] = useState(null);
+  const copy = async (text, what) => { try { await navigator.clipboard.writeText(text); setCopied(what); setTimeout(() => setCopied(null), 2500); } catch (e) {} };
+  const script = robinhoodScript({ url: SYNC_CONFIG.url, key: SYNC_CONFIG.key, code: sync.code, start: todayISO().replace(/-/g, "/") });
+  const f = sync.lastFill;
+  const btn = "flex items-center gap-1.5 rounded-lg border border-slate-600 px-3 py-1.5 text-xs font-semibold text-slate-100 hover:bg-slate-700";
+  return (
+    <div className="rounded-lg border border-slate-700 bg-slate-900/50 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-sm font-semibold text-white">Robinhood auto-sync</div>
+        <button type="button" onClick={() => setOpen((v) => !v)} className="text-xs text-indigo-300 hover:text-indigo-200">{open ? "Hide setup" : "Set up"}</button>
+      </div>
+      <p className="mt-1 text-xs text-slate-400">{f ? <>Last Robinhood trade: {f.side === "buy" ? "bought" : "sold"} {f.shares} {f.ticker} at {usd(f.price, 2)} on {fmtDate(f.date)}. New buys and sells show up here on their own.</> : "Your Robinhood buys and sells get added here on their own, from Robinhood's trade emails in your Gmail. No Robinhood login needed."}</p>
+      {open && (
+        <ol className="mt-3 list-decimal space-y-2.5 pl-5 text-xs text-slate-300">
+          <li>Go to <a href="https://script.google.com/home/projects/create" target="_blank" rel="noreferrer" className="text-indigo-300 underline">script.google.com</a> (signed into the Gmail that gets your Robinhood emails). A new project opens.</li>
+          <li>Delete what's in the editor, then paste this: <button type="button" onClick={() => copy(script, "script")} className={btn + " mt-1"}><Icon name={copied === "script" ? "Check" : "Copy"} size={12} />{copied === "script" ? "Copied" : "Copy script"}</button><span className="mt-1 block text-slate-500">It has your private sync code in it, so don't share it.</span></li>
+          <li>Click the gear (Project Settings) on the left, turn on <b>Show "appsscript.json"</b>, go back to the editor, open appsscript.json and replace it with this (so it can only <i>read</i> email): <button type="button" onClick={() => copy(ROBINHOOD_MANIFEST, "manifest")} className={btn + " mt-1"}><Icon name={copied === "manifest" ? "Check" : "Copy"} size={12} />{copied === "manifest" ? "Copied" : "Copy settings"}</button></li>
+          <li>Save, pick <b>setup</b> in the menu at the top, and press <b>Run</b>. Allow access when Google asks (if it says "unverified app", click Advanced → Go to project, since it's your own script).</li>
+          <li>Done. It checks every 15 minutes. Sales go into Trade history and buys into Holdings.</li>
+        </ol>
+      )}
+    </div>
   );
 }
 
